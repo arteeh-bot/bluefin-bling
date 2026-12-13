@@ -295,6 +295,89 @@ function existingDirectory(path, home) {
     return {path: canonical, resolved};
 }
 
+function decodeXmlEntities(value) {
+    const entities = {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'"};
+    return value.replace(/&(?:(amp|lt|gt|quot|apos)|#(\d+)|#x([0-9a-fA-F]+));/g, (match, named, dec, hex) => {
+        if (named)
+            return entities[named];
+        const cp = dec ? Number.parseInt(dec, 10) : Number.parseInt(hex, 16);
+        if (!Number.isInteger(cp) || cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+            return match;
+        return String.fromCodePoint(cp);
+    });
+}
+
+// Folders added in the Syncthing web UI live only in config.xml. Mount any that
+// already exist as directories so the container can reach them after a restart.
+function configuredFolderPaths(stateDir, home) {
+    const contents = readOwned(GLib.build_filenamev([stateDir, 'config.xml']));
+    if (contents === null)
+        return [];
+    const stripped = contents
+        .replace(/<!--[\s\S]*?-->/g, '')
+        .replace(/<defaults\b[^>]*>[\s\S]*?<\/defaults>/g, '');
+    const paths = [];
+    for (const [, attributes] of stripped.matchAll(/<folder\s([^>]*)>/g)) {
+        const raw = attributes.match(/(?:^|\s)path=(?:"([^"]*)"|'([^']*)')/);
+        const value = raw?.[1] ?? raw?.[2];
+        if (!value)
+            continue;
+        try {
+            paths.push(resolveLegacyFolderPath(decodeXmlEntities(value), home));
+        } catch (_) {
+            // Unusable paths stay unmounted; the daemon reports them itself.
+        }
+    }
+    return paths;
+}
+
+function configuredFolderForbiddenRoots(stateDir, quadletDir) {
+    const candidates = [
+        GLib.get_user_config_dir(),
+        GLib.get_user_data_dir(),
+        GLib.get_user_state_dir(),
+        GLib.get_user_cache_dir(),
+        stateDir,
+        quadletDir,
+    ];
+    const roots = new Set();
+    for (const candidate of candidates) {
+        if (!candidate)
+            continue;
+        try {
+            const canonical = absolutePath(candidate);
+            roots.add(canonical);
+            if (file(canonical).query_exists(null)) {
+                const resolved = command(['/usr/bin/realpath', '-e', '--', canonical], true);
+                if (resolved)
+                    roots.add(resolved);
+            }
+        } catch (_) {
+            // Ignore malformed XDG overrides here; safe-path checks still enforce $HOME/non-dot bounds.
+        }
+    }
+    return [...roots];
+}
+
+function isSafeConfiguredFolder(target, home, forbiddenRoots) {
+    if (!target.resolved.startsWith(`${home}/`))
+        return false;
+    if (info(target.resolved)?.get_attribute_uint32('unix::uid') !== UID)
+        return false;
+    if (target.resolved.slice(home.length + 1).split('/').some(segment => segment.startsWith('.')))
+        return false;
+    if (target.path.startsWith(`${home}/`) &&
+        target.path.slice(home.length + 1).split('/').some(segment => segment.startsWith('.')))
+        return false;
+    for (const root of forbiddenRoots) {
+        for (const candidate of [target.resolved, target.path]) {
+            if (candidate === root || candidate.startsWith(`${root}/`) || root.startsWith(`${candidate}/`))
+                return false;
+        }
+    }
+    return true;
+}
+
 function nativeAutostartLink(serviceName) {
     if (serviceName !== 'syncthing.service')
         return null;
@@ -437,6 +520,13 @@ function prepare(request) {
         // Preserve legacy config paths even when they are symlink aliases of an XDG directory.
         if (!Array.from(mounts.values()).includes(target.path))
             mounts.set(`extra:${target.path}`, target.path);
+    }
+    const forbiddenConfiguredRoots = configuredFolderForbiddenRoots(stateDir, quadletDir);
+    for (const path of configuredFolderPaths(stateDir, home)) {
+        const target = existingDirectory(path, home);
+        if (target && isSafeConfiguredFolder(target, home, forbiddenConfiguredRoots) &&
+            !Array.from(mounts.values()).includes(target.path))
+            mounts.set(`configured:${target.path}`, target.path);
     }
     const previousEnv = readOwned(envFile);
     const {key, guiPassword} = credentials(previousEnv);
